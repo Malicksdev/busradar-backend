@@ -24,6 +24,7 @@ function hoursAgo(h) {
   return new Date(Date.now() - h * 60 * 60 * 1000);
 }
 
+// 🔥 FIXED LATRA FETCH (browser-like request + debug logs)
 async function fetchFromLATRA(plate, hoursBack = 6) {
   const end = new Date();
   const start = hoursAgo(hoursBack);
@@ -34,25 +35,45 @@ async function fetchFromLATRA(plate, hoursBack = 6) {
     `&start_date_time=${encodeURIComponent(formatDate(start))}` +
     `&end_date_time=${encodeURIComponent(formatDate(end))}`;
 
-  const headers = {
-    Accept: "application/json",
-    "User-Agent": "Mozilla/5.0 (compatible; BusRadar/1.0)",
-  };
+  const response = await fetch(url, {
+    method: "GET",
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "Accept": "application/json, text/plain, */*",
+      "Referer": "https://pis.latra.go.tz/",
+      "Origin": "https://pis.latra.go.tz",
+      "Connection": "keep-alive",
+    },
+  });
 
-  const response = await fetch(url, { headers });
+  const text = await response.text();
+
+  console.log("──────── LATRA DEBUG ────────");
+  console.log("Plate:", plate);
+  console.log("Status:", response.status);
+  console.log("Response preview:", text.slice(0, 500));
+  console.log("────────────────────────────");
 
   if (!response.ok) {
     throw new Error(`LATRA returned HTTP ${response.status}`);
   }
 
-  return await response.json();
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error("Failed to parse LATRA response");
+  }
 }
 
+// Shape response
 function shapeBusData(plate, json) {
   const points = json.data ?? json ?? [];
+
   if (!Array.isArray(points) || points.length === 0) return null;
 
   const latest = points[0];
+
   const trail = points.slice(0, 10).map((p) => ({
     lat: parseFloat(p.latitude),
     lng: parseFloat(p.longitude),
@@ -70,14 +91,16 @@ function shapeBusData(plate, json) {
   };
 }
 
-// ─── Mock data (used when MOCK_MODE=true in .env) ────────────────────────────
+// ─── Mock fallback ───────────────────────────────────────────────────────────
 function mockBusData(plate) {
   const base = { lat: -6.8, lng: 37.4 };
   const spread = () => (Math.random() - 0.5) * 4;
+
   const trail = Array.from({ length: 8 }, (_, i) => ({
     lat: base.lat + spread() - i * 0.05,
     lng: base.lng + spread() + i * 0.03,
   }));
+
   return {
     plate: plate.toUpperCase(),
     lat: trail[0].lat,
@@ -85,33 +108,39 @@ function mockBusData(plate) {
     speed: Math.floor(Math.random() * 100 + 40),
     bearing: Math.floor(Math.random() * 360),
     time: new Date().toISOString(),
-    location: "Mock — LATRA API unavailable",
+    location: "Mock — LATRA unavailable",
     trail,
     isMock: true,
   };
 }
 
-// ─── Routes ───────────────────────────────────────────────────────────────────
+// ─── Routes ─────────────────────────────────────────────────────────────────
 
-// GET /api/bus?plate=T611EJP
+// GET /api/bus?plate=T301EPH
 app.get("/api/bus", async (req, res) => {
   const plate = (req.query.plate ?? "").trim().toUpperCase();
-  if (!plate) return res.status(400).json({ error: "plate query param required" });
+
+  if (!plate) {
+    return res.status(400).json({ error: "plate query param required" });
+  }
 
   let busData = null;
   let usedMock = false;
 
   try {
-    // Try last 6 hours first, then fall back to 24 hours
+    // Try 6 hours first
     let json = await fetchFromLATRA(plate, 6);
     busData = shapeBusData(plate, json);
 
+    // Fallback: 24 hours
     if (!busData) {
+      console.log("No data in 6h, trying 24h...");
       json = await fetchFromLATRA(plate, 24);
       busData = shapeBusData(plate, json);
     }
   } catch (err) {
-    console.warn(`LATRA fetch failed for ${plate}: ${err.message}`);
+    console.warn(`LATRA fetch failed for ${plate}:`, err.message);
+
     if (process.env.MOCK_MODE === "true") {
       busData = mockBusData(plate);
       usedMock = true;
@@ -119,10 +148,12 @@ app.get("/api/bus", async (req, res) => {
   }
 
   if (!busData) {
-    return res.status(404).json({ error: "Bus not found or no recent GPS data" });
+    return res.status(404).json({
+      error: "Bus not found or LATRA returned no usable GPS data",
+    });
   }
 
-  // Upsert into Supabase
+  // Save to Supabase
   const { error: dbErr } = await supabase.from("buses").upsert(
     {
       plate: busData.plate,
@@ -139,13 +170,15 @@ app.get("/api/bus", async (req, res) => {
     { onConflict: "plate" }
   );
 
-  if (dbErr) console.error("Supabase upsert error:", dbErr.message);
+  if (dbErr) {
+    console.error("Supabase upsert error:", dbErr.message);
+  }
 
   res.json(busData);
 });
 
-// GET /api/buses — all saved buses
-app.get("/api/buses", async (req, res) => {
+// GET /api/buses
+app.get("/api/buses", async (_req, res) => {
   const { data, error } = await supabase
     .from("buses")
     .select("*")
@@ -172,7 +205,10 @@ app.get("/api/buses", async (req, res) => {
   res.json(buses);
 });
 
+// Health check
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 const PORT = process.env.PORT ?? 3000;
-app.listen(PORT, () => console.log(`BusRadar backend running on port ${PORT}`));
+app.listen(PORT, () =>
+  console.log(`🚀 BusRadar backend running on port ${PORT}`)
+);
